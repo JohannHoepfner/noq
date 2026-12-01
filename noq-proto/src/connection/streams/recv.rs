@@ -26,9 +26,11 @@ pub(super) struct Recv {
 
 impl Recv {
     pub(super) fn new(initial_max_data: u64) -> Box<Self> {
+        let mut assembler = Assembler::new();
+        assembler.set_receive_window(initial_max_data);
         Box::new(Self {
             state: RecvState::default(),
-            assembler: Assembler::new(),
+            assembler,
             sent_max_stream_data: initial_max_data,
             end: 0,
             stopped: false,
@@ -40,6 +42,7 @@ impl Recv {
     pub(super) fn reinit(&mut self, initial_max_data: u64) {
         self.state = RecvState::default();
         self.assembler.reinit();
+        self.assembler.set_receive_window(initial_max_data);
         self.sent_max_stream_data = initial_max_data;
         self.end = 0;
         self.stopped = false;

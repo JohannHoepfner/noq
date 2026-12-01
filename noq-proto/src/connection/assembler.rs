@@ -23,6 +23,7 @@ pub(super) struct Assembler {
     /// application, aka the stream offset.
     bytes_read: u64,
     end: u64,
+    max_chunks: usize,
 }
 
 impl Assembler {
@@ -33,9 +34,25 @@ impl Assembler {
     /// Reset to the initial state
     pub(super) fn reinit(&mut self) {
         let old_data = mem::take(&mut self.data);
+        let max_chunks = self.max_chunks;
         *self = Self::default();
         self.data = old_data;
         self.data.clear();
+        self.max_chunks = max_chunks;
+    }
+
+    pub(super) fn set_receive_window(&mut self, window: u64) {
+        self.max_chunks = usize::try_from(window / BYTES_PER_CHUNK)
+            .unwrap_or(usize::MAX)
+            .max(MIN_MAX_CHUNKS);
+    }
+
+    fn max_chunks(&self) -> usize {
+        self.max_chunks.max(MIN_MAX_CHUNKS)
+    }
+
+    fn compact_threshold(&self) -> usize {
+        self.max_chunks().saturating_mul(2)
     }
 
     pub(super) fn is_ordered(&self) -> bool {
@@ -125,7 +142,10 @@ impl Assembler {
     /// are treated as already delivered and discarded.
     fn defragment(&mut self, start: u64) {
         // Chunks smaller than min_chunk_size are merged regardless of fragmentation
-        let min_chunk_size = max(self.buffered.div_ceil(MAX_CHUNKS), MIN_RETAINED_CHUNK_SIZE);
+        let min_chunk_size = max(
+            self.buffered.div_ceil(self.max_chunks()),
+            MIN_RETAINED_CHUNK_SIZE,
+        );
         let mut buffers = mem::take(&mut self.data);
         self.buffered = 0;
         let mut fragmented_buffered = 0;
@@ -240,10 +260,10 @@ impl Assembler {
         // balance between defragmentation overhead and over-allocation.
         let threshold = 32768.max(buffered * 3 / 2);
         // Small gapped frames hold over-allocation below the threshold, so bound the count too.
-        if over_allocation > threshold || self.data.len() > COMPACT_THRESHOLD {
+        if over_allocation > threshold || self.data.len() > self.compact_threshold() {
             self.defragment(0);
             // ngtcp2 uses a threshold of 4000 -- try to be a little more conservative?
-            if self.data.len() > MAX_CHUNKS {
+            if self.data.len() > self.max_chunks() {
                 return Err(TooManyChunks);
             }
         }
@@ -401,7 +421,7 @@ fn insert_ordered(data: &mut VecDeque<Buffer>, buffer: Buffer) {
 ///
 /// Independent of how much memory those spans over-allocate. A frame is rejected only
 /// if compaction cannot get the count back down to this.
-const MAX_CHUNKS: usize = 1024;
+const MIN_MAX_CHUNKS: usize = 1024;
 
 /// Minimum size of a defragmented chunk that is retained without coalescing.
 ///
@@ -413,7 +433,7 @@ const MIN_RETAINED_CHUNK_SIZE: usize = 128;
 ///
 /// Above `MAX_CHUNKS` so a flood of mergeable frames cannot force a defragmentation
 /// per frame.
-const COMPACT_THRESHOLD: usize = 2 * MAX_CHUNKS;
+const BYTES_PER_CHUNK: u64 = 1200;
 
 #[cfg(test)]
 mod test {
@@ -755,7 +775,7 @@ mod test {
         let mut x = Assembler::new();
         let data = Bytes::from(vec![0; FRAME_LEN]);
         let mut offset = 0u64;
-        while offset < (2 * COMPACT_THRESHOLD * FRAME_LEN) as u64 {
+        while offset < (2 * x.compact_threshold() * FRAME_LEN) as u64 {
             x.insert(offset, data.clone(), FRAME_LEN)
                 .expect("contiguous lossless data must not be rejected");
             offset += FRAME_LEN as u64;
@@ -768,7 +788,7 @@ mod test {
         let data = Bytes::from(vec![0; MIN_RETAINED_CHUNK_SIZE]);
         let mut offset = 0;
         // Fill with minimum sized chunks.
-        for _ in 0..MAX_CHUNKS {
+        for _ in 0..MIN_MAX_CHUNKS {
             x.insert(offset, data.clone(), data.len()).unwrap();
             offset += data.len() as u64;
         }
@@ -776,7 +796,7 @@ mod test {
         // chunks to stay within MAX_CHUNKS
         x.insert(offset, Bytes::from_static(b"x"), 1).unwrap();
         x.defragment(0);
-        assert!(x.data.len() <= MAX_CHUNKS);
+        assert!(x.data.len() <= MIN_MAX_CHUNKS);
     }
 
     #[test]
@@ -801,7 +821,7 @@ mod test {
         // Withhold offset 0 so an ordered reader can never drain anything.
         let mut offset = 1u64;
         let mut result = Ok(());
-        for _ in 0..(MAX_CHUNKS * 8) {
+        for _ in 0..(MIN_MAX_CHUNKS * 8) {
             result = x.insert(offset, Bytes::from_static(b"gap"), 3);
             if result.is_err() {
                 break;
@@ -810,7 +830,7 @@ mod test {
         }
         assert_matches!(result, Err(TooManyChunks));
         assert!(
-            x.data.len() <= COMPACT_THRESHOLD + 1,
+            x.data.len() <= x.compact_threshold() + 1,
             "chunk count {} exceeded the bound",
             x.data.len()
         );
@@ -825,10 +845,10 @@ mod test {
         x.ensure_ordering(false).unwrap();
         let top = 1_000_000u64;
         x.insert(top, Bytes::from_static(b"ab"), 2).unwrap();
-        for k in 0..(4 * MAX_CHUNKS as u64) {
+        for k in 0..(4 * MIN_MAX_CHUNKS as u64) {
             x.insert(top - k - 1, Bytes::from_static(b"ab"), 2).unwrap();
             assert!(
-                x.data.len() <= COMPACT_THRESHOLD + 1,
+                x.data.len() <= x.compact_threshold() + 1,
                 "chunk count {} exceeded the bound at k={k}",
                 x.data.len()
             );
@@ -841,23 +861,23 @@ mod test {
         // so each one pushes a chunk; they must not be rejected, or compact every frame.
         let mut x = Assembler::new();
         // Withhold offset 0 so nothing can be drained.
-        for i in 0..MAX_CHUNKS as u64 {
+        for i in 0..MIN_MAX_CHUNKS as u64 {
             x.insert(1 + i * 4, Bytes::from_static(b"abc"), 3).unwrap();
         }
         let mut max_len = x.data.len();
-        for _ in 0..(3 * MAX_CHUNKS) {
+        for _ in 0..(3 * MIN_MAX_CHUNKS) {
             x.insert(1, Bytes::from_static(b"abc"), 3)
                 .expect("duplicate flood must not be rejected");
             max_len = max_len.max(x.data.len());
             assert!(
-                x.data.len() <= COMPACT_THRESHOLD + 1,
+                x.data.len() <= x.compact_threshold() + 1,
                 "chunk count {} exceeded the bound",
                 x.data.len()
             );
         }
         // Compacting on every frame would pin the count at `MAX_CHUNKS`.
         assert!(
-            max_len > MAX_CHUNKS,
+            max_len > MIN_MAX_CHUNKS,
             "buffer compacted on every frame (max observed len {max_len})"
         );
     }
