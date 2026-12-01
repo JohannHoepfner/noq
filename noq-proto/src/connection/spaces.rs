@@ -145,10 +145,6 @@ impl PacketSpace {
     /// [`Connection::can_send_1rtt`]: super::Connection::can_send_1rtt
     /// [`Connection::space_can_send`]: super::Connection::space_can_send
     pub(super) fn can_send(&self, path_id: PathId, streams: &StreamsState) -> SendableFrames {
-        let acks = self
-            .number_spaces
-            .values()
-            .any(|pns| pns.pending_acks.can_send());
         let probing_frames = self
             .number_spaces
             .get(&path_id)
@@ -159,7 +155,7 @@ impl PacketSpace {
             .is_some_and(|s| s.pending_ping || s.pending_immediate_ack);
         let other = !self.pending.is_empty(streams);
         SendableFrames {
-            acks,
+            acks: false,
             close: false,
             probing_frames,
             space_specific,
