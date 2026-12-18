@@ -417,10 +417,13 @@ fn insert_ordered(data: &mut VecDeque<Buffer>, buffer: Buffer) {
     data.insert(idx, buffer);
 }
 
-/// Bound on the number of distinct spans kept for a stream.
+/// We bound on the number of distinct spans kept for a stream.
 ///
 /// Independent of how much memory those spans over-allocate. A frame is rejected only
 /// if compaction cannot get the count back down to this.
+///
+/// The real limit is calculated per stream and scales with the receive window. This serves as a
+/// lower bound.
 const MIN_MAX_CHUNKS: usize = 1024;
 
 /// Minimum size of a defragmented chunk that is retained without coalescing.
@@ -429,10 +432,6 @@ const MIN_MAX_CHUNKS: usize = 1024;
 /// being cheap to copy while reducing the overhead of many small buffer nodes.
 const MIN_RETAINED_CHUNK_SIZE: usize = 128;
 
-/// Chunk count past which `insert` compacts before deciding whether to reject.
-///
-/// Above `MAX_CHUNKS` so a flood of mergeable frames cannot force a defragmentation
-/// per frame.
 const BYTES_PER_CHUNK: u64 = 1200;
 
 #[cfg(test)]
