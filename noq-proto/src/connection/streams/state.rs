@@ -124,6 +124,10 @@ pub struct StreamsState {
     ///
     /// Note this may be less than `unacked_data` if the user has set a new value.
     pub(super) send_window: u64,
+    /// Total quantity of outgoing data written by the application but not transmitted yet
+    pub(super) unsent_data: u64,
+    /// Configured upper bound for not yet transmitted data per stream
+    pub(super) stream_send_buffer: Option<u64>,
     /// Configured upper bound for how much unacked data the peer can send us per stream
     pub(super) stream_receive_window: u64,
 
@@ -157,6 +161,7 @@ impl StreamsState {
         receive_window: VarInt,
         stream_receive_window: VarInt,
         default_incremental: bool,
+        stream_send_buffer: Option<u64>,
     ) -> Self {
         Self {
             side,
@@ -185,6 +190,8 @@ impl StreamsState {
             data_recvd: 0,
             unacked_data: 0,
             send_window,
+            unsent_data: 0,
+            stream_send_buffer,
             stream_receive_window: stream_receive_window.into(),
             initial_max_stream_data_uni: 0u32.into(),
             initial_max_stream_data_bidi_local: 0u32.into(),
@@ -245,6 +252,7 @@ impl StreamsState {
         self.pending.clear();
         self.send_streams = 0;
         self.data_sent = 0;
+        self.unsent_data = 0;
         self.connection_blocked.clear();
     }
 
@@ -576,7 +584,9 @@ impl StreamsState {
             // Now that we know the `StreamId`, we can better account for how many bytes
             // are required to encode it.
             let max_buf_size = builder.frame_space_remaining() - 1 - VarInt::size(id.into());
+            let unsent_before = stream.pending.unsent_len();
             let (offsets, encode_length) = stream.pending.poll_transmit(max_buf_size);
+            self.unsent_data -= unsent_before - stream.pending.unsent_len();
             let fin = offsets.end == stream.pending.offset()
                 && matches!(stream.state, SendState::DataSent { .. });
             if fin {
@@ -682,7 +692,9 @@ impl StreamsState {
                         stream.affinity,
                     );
                 }
+                let unsent_before = stream.pending.unsent_len();
                 stream.pending.retransmit_all_for_0rtt();
+                self.unsent_data += stream.pending.unsent_len() - unsent_before;
             }
         }
     }
@@ -758,9 +770,20 @@ impl StreamsState {
 
     /// Returns the maximum amount of data this is allowed to be written on the connection
     pub(crate) fn write_limit(&self) -> u64 {
+        let windowed = match self.stream_send_buffer {
+            Some(_) => self.unacked_data - self.unsent_data,
+            None => self.unacked_data,
+        };
         (self.max_data - self.data_sent)
             // `send_window` can be set after construction to something *less* than `unacked_data`
-            .min(self.send_window.saturating_sub(self.unacked_data))
+            .min(self.send_window.saturating_sub(windowed))
+    }
+
+    pub(super) fn stream_write_limit(stream_send_buffer: Option<u64>, stream: &Send) -> u64 {
+        match stream_send_buffer {
+            Some(limit) => limit.saturating_sub(stream.pending.unsent_len()),
+            None => u64::MAX,
+        }
     }
 
     /// Yield stream events
@@ -771,10 +794,20 @@ impl StreamsState {
         }
 
         if self.write_limit() > 0 {
-            while let Some(id) = self.connection_blocked.pop() {
+            let mut index = self.connection_blocked.len();
+            while index > 0 {
+                index -= 1;
+                let id = self.connection_blocked[index];
                 let Some(stream) = self.send.get_mut(&id).and_then(|s| s.as_mut()) else {
+                    self.connection_blocked.remove(index);
                     continue;
                 };
+                if stream.is_writable()
+                    && Self::stream_write_limit(self.stream_send_buffer, stream) == 0
+                {
+                    continue;
+                }
+                self.connection_blocked.remove(index);
 
                 debug_assert!(stream.connection_blocked);
                 stream.connection_blocked = false;
@@ -1022,6 +1055,7 @@ mod tests {
             (1024 * 1024u32).into(),
             (1024 * 1024u32).into(),
             true,
+            None,
         )
     }
 
@@ -1035,6 +1069,7 @@ mod tests {
             (1024 * 1024u32).into(),
             (1024 * 1024u32).into(),
             true,
+            None,
         );
         let id = StreamId::new(Side::Server, Dir::Uni, 0);
         let initial_max = client.local_max_data;
@@ -2295,6 +2330,7 @@ mod tests {
             (1024 * 1024u32).into(),
             (1024 * 1024u32).into(),
             true,
+            None,
         );
         // No slots allocated until a stream is actually received.
         assert!(client.recv.is_empty());

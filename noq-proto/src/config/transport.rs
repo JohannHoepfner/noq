@@ -36,6 +36,7 @@ pub struct TransportConfig {
     pub(crate) stream_receive_window: VarInt,
     pub(crate) receive_window: VarInt,
     pub(crate) send_window: u64,
+    pub(crate) stream_send_buffer: Option<u64>,
     pub(crate) send_fairness: bool,
 
     pub(crate) packet_threshold: u32,
@@ -154,6 +155,12 @@ impl TransportConfig {
     /// every connection uses the entire window.
     pub fn send_window(&mut self, value: u64) -> &mut Self {
         self.send_window = value;
+        self
+    }
+
+    /// Maximum amount of not yet transmitted data buffered per send stream
+    pub fn stream_send_buffer(&mut self, value: Option<u64>) -> &mut Self {
+        self.stream_send_buffer = value;
         self
     }
 
@@ -590,6 +597,7 @@ impl Default for TransportConfig {
             stream_receive_window: STREAM_RWND.into(),
             receive_window: VarInt::MAX,
             send_window: (8 * STREAM_RWND).into(),
+            stream_send_buffer: None,
             send_fairness: true,
 
             packet_threshold: 3,
@@ -644,6 +652,7 @@ impl fmt::Debug for TransportConfig {
             stream_receive_window,
             receive_window,
             send_window,
+            stream_send_buffer,
             send_fairness,
             packet_threshold,
             time_threshold,
@@ -683,6 +692,7 @@ impl fmt::Debug for TransportConfig {
             .field("stream_receive_window", stream_receive_window)
             .field("receive_window", receive_window)
             .field("send_window", send_window)
+            .field("stream_send_buffer", stream_send_buffer)
             .field("send_fairness", send_fairness)
             .field("packet_threshold", packet_threshold)
             .field("time_threshold", time_threshold)

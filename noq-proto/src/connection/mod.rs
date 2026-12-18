@@ -425,6 +425,7 @@ impl Connection {
                 config.receive_window,
                 config.stream_receive_window,
                 config.send_fairness,
+                config.stream_send_buffer,
             ),
             datagrams: DatagramState::new(&config),
             config,

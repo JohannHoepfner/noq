@@ -283,6 +283,7 @@ impl<'a> SendStream<'a> {
         }
 
         let limit = self.state.write_limit();
+        let stream_send_buffer = self.state.stream_send_buffer;
 
         let max_send_data = self.state.max_send_data(self.id);
         let default_incremental = self.state.default_incremental;
@@ -294,6 +295,7 @@ impl<'a> SendStream<'a> {
             .map(get_or_insert_send(max_send_data, default_incremental))
             .ok_or(WriteError::ClosedStream)?;
 
+        let limit = limit.min(StreamsState::stream_write_limit(stream_send_buffer, stream));
         if limit == 0 {
             trace!(
                 stream = %self.id, max_data = self.state.max_data, data_sent = self.state.data_sent,
@@ -310,6 +312,7 @@ impl<'a> SendStream<'a> {
         let written = stream.write(source, limit)?;
         self.state.data_sent += written.bytes as u64;
         self.state.unacked_data += written.bytes as u64;
+        self.state.unsent_data += written.bytes as u64;
         trace!(stream = %self.id, "wrote {} bytes", written.bytes);
         if !was_pending {
             self.state.pending.push_pending(
@@ -383,6 +386,7 @@ impl<'a> SendStream<'a> {
         // send. We leave flow control alone because the peer's responsible for issuing additional
         // credit based on the final offset communicated in the RESET_STREAM frame we send.
         self.state.unacked_data -= stream.pending.unacked();
+        self.state.unsent_data -= stream.pending.unsent_len();
         stream.reset();
         self.state.pending.remove(self.id);
         self.pending.reset_stream.push((self.id, error_code));
